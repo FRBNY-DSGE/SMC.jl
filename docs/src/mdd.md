@@ -57,6 +57,23 @@ res = bridge_combine(bd, logkernel; lognorm = effective_prior_lognorm(m.paramete
 res.log_mdd, res.nse, res.nse_batch, res.is_log_mdd
 ```
 
+### Checking the incremental-weight bookkeeping
+
+`smc_mdd_diagnostics` recomputes `smc_log_mdd` stage by stage from the saved `w` and `W`
+(bitwise), checks the matrices against the tempering schedule (columns per stage, `W` columns
+summing to N, `w[:, 1]` unused, no NaN/Inf/zero weights, resampled columns vs
+`cloud.resamples`, the logged value), and returns the per-stage increments, incremental ESS,
+a split by φ range and the left-Riemann thermodynamic integral of the same weights, which
+the SMC sum exceeds by Jensen's inequality. `smc_check_resume` checks that a run resumed from
+a checkpoint kept the checkpoint's columns of `w`, `W` and φ. Passing them shows the sum is
+computed correctly for the path the sampler took; it says nothing about the low bias above.
+
+```julia
+d = smc_mdd_diagnostics("smc_cloud_….jld2"; phi_breaks = [0.01, 0.1, 0.5])
+d.ok, d.checks, d.log_mdd, d.ti_gap, d.by_phi
+smc_check_resume("smc_cloud_…_stage=590.jld2", "smc_cloud_….jld2").ok
+```
+
 ### Functions
 
 ```@docs
@@ -74,4 +91,6 @@ BoundsTransform
 parameter_slots
 duplicate_clusters
 smc_log_mdd
+smc_mdd_diagnostics
+smc_check_resume
 ```

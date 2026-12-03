@@ -34,6 +34,7 @@ my_tests = [
             "add_parameters_to_cloud",
             "diagnostics",
             "mdd_estimators",
+            "mdd_checks",
             "param_blocks",
             "param_blocks_coverage",
             "vintage_bridge",

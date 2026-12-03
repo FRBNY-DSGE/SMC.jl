@@ -32,7 +32,7 @@ this + `log_prob_old_data` (B1: the saved `w` leave that particle-constant facto
     shortfall accumulates over the stages: the estimate is then biased **low**, by tens of
     log points in large models (the bookkeeping can be exactly right). Check it against
     `bridge_sampling` on the final cloud (and `is_lower_bound`, an estimate below which is
-    wrong) before using it to compare models.
+    wrong) before using it to compare models. `smc_mdd_diagnostics` checks the bookkeeping.
 """
 function smc_log_mdd(w::AbstractMatrix, W::AbstractMatrix)
     size(w, 2) < 2 && return 0.0
