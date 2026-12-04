@@ -48,10 +48,12 @@ mc_φ    = mc_cloud.tempering_schedule
 
 @testset "smc_mdd_diagnostics on an SMC run" begin
     d = smc_mdd_diagnostics(mc_path; phi_breaks = [0.01, 0.1, 0.5])
-    d.ok || @show d.checks d.n_zero_w   # which check failed, if any
+    d.ok || @show d.checks d.n_zero_w d.max_zero_share d.ess_cloud_maxdev   # which check failed, if any
     @test d.ok
     @test all(values(d.checks))
     @test haskey(d.checks, :logged_matches) && haskey(d.checks, :resamples_match)
+    @test haskey(d.checks, :complete) && haskey(d.checks, :ess_matches_cloud) && !haskey(d.checks, :ti_gap_nonneg)
+    @test d.ess_cloud_maxdev < 1e-12
     # Bitwise: the stage-by-stage recomputation, smc_log_mdd and the logged estimate
     @test d.log_mdd === SMC.smc_log_mdd(mc_w, mc_W)
     @test d.log_mdd === mc_out["log_mdd_estimates"]["smc"]
@@ -124,6 +126,30 @@ end
     @test !d.ok && !d.checks.logged_matches
     d = smc_mdd_diagnostics(mc_w, mc_W, mc_φ; resamples = mc_cloud.resamples + 1)
     @test !d.ok && !d.checks.resamples_match
+
+    # A schedule shifted by one stage (same length, still increasing): a final file must end at 1
+    φs = vcat(0.0, mc_φ[2] / 2, mc_φ[2:end-1])
+    @test smc_mdd_diagnostics(mc_w, mc_W, φs).ok                     # nothing else sees it
+    d = smc_mdd_diagnostics(mc_w, mc_W, φs; logged = base.log_mdd)
+    @test !d.ok && !d.checks.complete && d.checks.logged_matches
+
+    # Swapped columns and zeroed weights: valid-looking weights that only the cloud's ESS
+    # history (or `logged`) ties to their stage. The Jensen gap stays ≥ 0 regardless.
+    ess_kw = (ess_cloud = mc_cloud.ESS, resamples = mc_cloud.resamples)
+    @test smc_mdd_diagnostics(mc_w, mc_W, mc_φ; ess_kw...).ok
+    j = first(j for j in 3:size(mc_w, 2)-1 if !(j in base.resampled_stages) && !(j + 1 in base.resampled_stages))
+    W = copy(mc_W); W[:, [j, j+1]] = W[:, [j+1, j]]
+    @test smc_mdd_diagnostics(mc_w, W, mc_φ).ok                      # no cloud: not caught
+    d = smc_mdd_diagnostics(mc_w, W, mc_φ; ess_kw...)
+    @test !d.ok && !d.checks.ess_matches_cloud && d.ti_gap >= 0
+    w = copy(mc_w); w[:, [j, j+1]] = w[:, [j+1, j]]
+    d = smc_mdd_diagnostics(w, mc_W, mc_φ; ess_kw...)
+    @test !d.ok && !d.checks.ess_matches_cloud
+    w = copy(mc_w); w[1:end÷2, j] .= 0.0
+    d = smc_mdd_diagnostics(w, mc_W, mc_φ)
+    @test d.ok && d.max_zero_share >= 0.5                             # visible, not flagged
+    @test !smc_mdd_diagnostics(w, mc_W, mc_φ; ess_kw...).checks.ess_matches_cloud
+    @test !smc_mdd_diagnostics(mc_w, mc_W, mc_φ; ess_cloud = mc_cloud.ESS[1:end-1]).checks.ess_matches_cloud
 end
 
 @testset "smc_check_resume after a real resume" begin
@@ -138,11 +164,13 @@ end
     r = smc_check_resume(ckpt, mc_path)
     @test r.ok && r.stage == s && r.n_stages == size(mc_w, 2)
     @test r.w_equal && r.W_equal && r.phi_equal && r.cloud_weights_equal
+    # Stage s+1 was weighted with the checkpoint's particles (not a bridge: the check applies)
+    @test r.loglh_next === true && r.loglh_next_maxdev < 1e-9
 
     # A run resumed from it (SMC's continue_intermediate)
     res_path = mc_smc("resumed"; smc_seed = 31, continue_intermediate = true, loadpath = ckpt)
     r = smc_check_resume(ckpt, res_path)
-    @test r.ok && r.stage == s
+    @test r.ok && r.stage == s && r.loglh_next === true
     res = load(res_path)
     d = smc_mdd_diagnostics(res_path)
     @test d.ok && d.log_mdd === res["log_mdd_estimates"]["smc"]
@@ -158,6 +186,17 @@ end
     w0, W0, c0 = JLD2.jldopen(f -> (f["w"], f["W"], f["cloud"]), ckpt, "r")
     φ0 = c0.tempering_schedule
     @test smc_check_resume(w0, W0, φ0, mc_w, mc_W, mc_φ).ok
+    l0 = SMC.get_loglh(c0)
+    r = smc_check_resume(w0, W0, φ0, mc_w, mc_W, mc_φ; loglh_ckpt = l0)
+    @test r.ok && r.loglh_next === true
+    # Stages after the checkpoint out of order: the first s columns agree, the next does not
+    @test s + 2 <= size(mc_w, 2)
+    w = copy(mc_w); w[:, [s+1, s+2]] = w[:, [s+2, s+1]]
+    r = smc_check_resume(w0, W0, φ0, w, mc_W, mc_φ; loglh_ckpt = l0)
+    @test !r.ok && r.w_equal && r.W_equal && r.phi_equal && r.loglh_next === false
+    # Skipped without a stage after s, or without loglh_ckpt
+    @test smc_check_resume(w0, W0, φ0, w0, W0, φ0; loglh_ckpt = l0).loglh_next === nothing
+    @test smc_check_resume(w0, W0, φ0, w, mc_W, mc_φ).loglh_next === nothing
     w = copy(mc_w); w[findfirst(>(0), w[:, s]), s] *= 1 + eps()
     r = smc_check_resume(w0, W0, φ0, w, mc_W, mc_φ)
     @test !r.ok && !r.w_equal && r.W_equal && r.phi_equal
@@ -182,7 +221,7 @@ end
     lpod     = old["log_mdd_estimates"]["smc"]
     br_path  = mc_smc("bridge"; smc_seed = 42, old_data = old_data,
                       old_cloud = old["cloud"], tempered_update_prior_weight = 0.0,
-                      log_prob_old_data = lpod)
+                      log_prob_old_data = lpod, save_intermediate = true, intermediate_stage_increment = 2)
     br = load(br_path)
     d  = smc_mdd_diagnostics(br_path; log_mdd_offset = lpod)
     @test d.ok && all(values(d.checks))
@@ -191,4 +230,38 @@ end
     @test d.ti_gap >= 0
     # Without the offset the logged value (a level) is not the bare sum (an increment)
     @test !smc_mdd_diagnostics(br_path).checks.logged_matches
+    @test haskey(d.checks, :ess_matches_cloud)
+    # Resume check on a bridge checkpoint: columns compared, the loglh tie skipped (bridge factor)
+    ck = joinpath(mc_dir, "bridge_stage=2.jld2")
+    if isfile(ck)
+        r = smc_check_resume(ck, br_path)
+        @test r.ok && r.loglh_next === nothing
+    end
+end
+
+@testset "Fixed tempering schedule (SMC's default): checkpoint and resume" begin
+    # The cloud holds all n_Φ values of a fixed schedule from the start, so a checkpoint's
+    # schedule is longer than its w; only the stages that ran are compared
+    fx_path = mc_smc("fixed"; smc_seed = 51, use_fixed_schedule = true, n_Φ = 40,
+                     save_intermediate = true, intermediate_stage_increment = 10)
+    ck = joinpath(mc_dir, "fixed_stage=10.jld2")
+    @test isfile(ck)
+    w0, c0 = JLD2.jldopen(f -> (f["w"], f["cloud"]), ck, "r")
+    @test size(w0, 2) == 10 && length(c0.tempering_schedule) == 40
+    d = smc_mdd_diagnostics(fx_path)
+    @test d.ok && d.n_stages == 40 && d.phi_end == 1.0
+    dc = smc_mdd_diagnostics(ck)
+    @test dc.ok && dc.n_stages == 10 && dc.phi_end == c0.tempering_schedule[10] < 1
+    @test dc.increments == d.increments[1:9]
+    r = smc_check_resume(ck, fx_path)
+    @test r.ok && r.sizes_ok && r.stage == 10 && r.loglh_next === true
+    res_path = mc_smc("fixed_resumed"; smc_seed = 51, use_fixed_schedule = true, n_Φ = 40,
+                      continue_intermediate = true, loadpath = ck)
+    @test load(res_path, "w") == load(fx_path, "w") && load(res_path, "W") == load(fx_path, "W")
+    r = smc_check_resume(ck, res_path)
+    @test r.ok && r.sizes_ok && r.loglh_next === true
+    @test smc_mdd_diagnostics(res_path).ok
+    # A final schedule shorter than its w is still an error
+    @test !smc_mdd_diagnostics(load(fx_path, "w"), load(fx_path, "W"),
+                               c0.tempering_schedule[1:39]).checks.n_columns
 end
