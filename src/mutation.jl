@@ -153,7 +153,8 @@ Execute one proposed move of the Metropolis-Hastings algorithm for a given param
 - `d_μ::Vector{Float64}`: The weighted mean of the particles (the proposal mean)
 - `d_Σ::Matrix{Float64}`: The weighted variance/covariance matrix of the particles
     (the proposal covariance)
-- `n_free_para::Int`: Number of free (non-fixed) parameters
+- `n_free_para::Int`: Number of free (non-fixed) parameters the blocks move: the acceptance
+    rate divides by it (smc passes the free parameters less its `frozen_params`)
 - `blocks_free::Vector{Vector{Int64}}`: A vector of index blocks, where the indices
     in each block corresponds to the ordering of free parameters only (e.g. all the
     indices will be ∈ 1:n_free_parameters)
