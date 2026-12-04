@@ -5,9 +5,9 @@ using Test, SMC, ModelConstructors, Distributions, JLD2, Random, LinearAlgebra, 
 #   1. without frozen_params (or with an empty list) a run is bitwise unchanged
 #   2. frozen parameters never change, for every particle, at every stage and in every MH
 #      proposal, with and without param_blocks; the others move
-#   3. frozen parameters are left out of the drift diagnostic
+#   3. frozen parameters are left out of the drift diagnostic and the health flags
 #   4. a checkpoint written before the freeze resumes, its frozen values kept; a frozen run's
-#      own checkpoint resumes bitwise
+#      own checkpoint resumes bitwise, and a frozen checkpoint does not resume unfrozen
 #   5. argument checks
 
 # Toy posterior: x1..x6 ~ N(0.1k, 1), r ∈ (0, 1) near 1, a free dummy d that the likelihood
@@ -122,7 +122,7 @@ mktempdir() do dir
         @test p[FZ_D] === 0.42 && p[1:7] != p0[1:7]
     end
 
-    @testset "Frozen parameters are left out of the drift diagnostic" begin
+    @testset "Frozen parameters are left out of the drift diagnostic and the health flags" begin
         out = load(joinpath(dir, "fz.jld2"))
         h   = out["stage_health"]
         @test all(iszero, h["drift_dir"][FZ_D, :])            # the direction u
@@ -132,6 +132,20 @@ mktempdir() do dir
         # drift_rms is the RMS over the other free parameters only
         for s in 1:length(h["stage"])
             @test h["drift_rms"][s] ≈ sqrt(mean(abs2, h["drift_delta"][FZ_GATE, s]))
+        end
+        # The health flags and the stage health CSV leave d out of the "not moving" check:
+        # without the exclusion, d (correlation 1) would be flagged on every frozen run
+        for name in ("fz", "fzplain", "fzshared")
+            r = load(joinpath(dir, name * ".jld2"))
+            hh = r["stage_health"]
+            @test all(x -> isnan(x) || x > 0.999, hh["corr"][FZ_D, :])
+            names = [:x1, :x2, :x3, :x4, :x5, :x6, :r, :d]
+            @test any(f -> occursin("(e.g. d)", f), SMC.stage_health_flags(hh; para_names = names))
+            @test !any(f -> occursin("(e.g. d)", f), SMC.stage_health_flags(hh; para_names = names, exclude = [FZ_D]))
+            @test !any(f -> occursin("(e.g. d)", f), r["health_flags"])
+            csv = split.(readlines(joinpath(dir, name * "_stage_health.csv")), ",")
+            jc, je = findfirst(==("max_corr_para"), csv[1]), findfirst(==("min_esjd_para"), csv[1])
+            @test all(row -> row[jc] != "d" && row[je] != "d", csv[2:end])
         end
         # An explicit drift_params that lists d leaves it out too
         dp = run("fzdp"; blk..., frozen_params = [:d], drift_params = [:x1, :x2, :d])
@@ -190,6 +204,16 @@ mktempdir() do dir
         # Another blocks layout than "checkpoint's last group = this run's + frozen" is refused
         @test_throws ArgumentError run("pre_bad"; resume = true, loadpath = ckpt("pre", 5),
                                        param_blocks = [[:r], [:x1]], blockwise_c = true, frozen_params = [:d])
+        # Without param_blocks too: a frozen checkpoint resumed without frozen_params (or with
+        # fewer) is refused rather than unfrozen silently; with the same list it resumes bitwise
+        for kw in ((n_blocks = 2,), (n_blocks = 2, frozen_params = Symbol[]))
+            err = try run("fzplain_unfreeze"; resume = true, loadpath = ckpt("fzplain", 5), kw...); nothing catch e; e end
+            @test err isa ArgumentError && occursin("written with frozen_params", err.msg)
+        end
+        @test !isfile(joinpath(dir, "fzplain_unfreeze.jld2"))
+        @test same_run(load(joinpath(dir, "fzplain.jld2")),
+                       run("fzplain_res"; resume = true, loadpath = ckpt("fzplain", 5), n_blocks = 2,
+                           frozen_params = [FZ_D]))
     end
 
     @testset "Argument checks" begin

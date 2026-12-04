@@ -78,14 +78,20 @@ function smc(loglikelihood::Function, parameters::ParameterVector{U}, data::Matr
     diagnostic (`drift_params`; their entries of the direction `drift_dir` and of the EWMA are
     zero). Meant for parameters that neither likelihood depends on, e.g. a dummy kept in both
     models of a bridge: their marginal then stays what it was when they were frozen (the
-    weights do not depend on them). Each entry must be a free parameter listed once, not in
+    weights do not depend on them), but only in expectation: frozen values are never
+    rejuvenated, so resampling erodes their diversity (e.g. 11 distinct values out of 500
+    after about 300 stages). MDD estimates on the final cloud (modified harmonic mean, bridge
+    sampling) should therefore leave the frozen dimensions out; where the likelihood does not
+    depend on them they integrate out against their prior. Each entry must be a free parameter listed once, not in
     `param_blocks`, and at least one free parameter must still move; needs `ridge_mode = :off`
     (the ridge moves every free parameter). Empty (the default) changes nothing. The
     acceptance rate (`cloud.accept`) divides by the free parameters that move. Saved as
     `frozen_params` in checkpoints and in the output. Resuming a checkpoint written without
     them works: with `param_blocks`, when the checkpoint's last group = this run's plus the
     frozen ones (its block scales are kept); the drift state is kept with the frozen entries
-    of its direction zeroed and the alarm history (`recent_z`) restarted.
+    of its direction zeroed and the alarm history (`recent_z`) restarted. A checkpoint written
+    with `frozen_params` must be resumed with at least the same list. The health flags and the
+    stage health CSV leave them out of the "particles are not moving" correlation check.
 - `λ::S = 2.1`: The 'bending coefficient' λ in Φ(n) = (n/N(Φ))^λ
 - `n_Φ::Int = 300`: Number of stages in the tempering schedule.
 - `resampling_method::Symbol`: Which resampling method to use.
@@ -803,6 +809,13 @@ end
                 accept_blocks = fill(cloud.accept, n_groups)
             end
         end
+        # A checkpoint's frozen parameters stay frozen: resuming it with fewer would unfreeze
+        # them silently (with param_blocks the block check above already refuses it)
+        ckpt_frozen = "frozen_params" in checkpoint_keys ? Symbol.(load(loadpath, "frozen_params")) : Symbol[]
+        issubset(ckpt_frozen, frozen_syms) ||
+            throw(ArgumentError("checkpoint $loadpath was written with frozen_params = $ckpt_frozen, " *
+                                "but this run freezes $frozen_syms: resume it with frozen_params " *
+                                "listing at least $ckpt_frozen"))
     else
         w_matrix = zeros(n_parts, 1)
         W_matrix = tempered_update ? (sum(get_weights(cloud)) <= 1.0 ?
@@ -1251,7 +1264,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
     =#
 
     flags = stage_health_flags(health; thresholds = health_thresholds,
-                               para_names = para_symbols[free_para_inds])
+                               para_names = para_symbols[free_para_inds], exclude = frozen_free)
     gap = mdd_gap_flag(estimates)
     gap === nothing || push!(flags, gap)
     if verbose != :none
@@ -1290,7 +1303,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
             end
         end
         write_stage_health(replace(savepath, r"\.jld2$" => "") * "_stage_health.csv", health;
-                           para_names = para_symbols[free_para_inds])
+                           para_names = para_symbols[free_para_inds], exclude = frozen_free)
         write_drift_health(replace(savepath, r"\.jld2$" => "") * "_drift.csv", health;
                            para_names = para_symbols[free_para_inds])
     end

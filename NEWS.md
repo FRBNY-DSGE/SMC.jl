@@ -30,7 +30,11 @@ New Features:
   freeze resumes (with `param_blocks`: its last group = this run's plus the frozen ones), with
   its block scales and drift state, the frozen entries of the drift direction zeroed and the
   alarm history restarted. For parameters the likelihood does not depend on (e.g. a dummy in
-  both models of a bridge). Empty (the default): runs are bitwise unchanged.
+  both models of a bridge; their marginal is kept only in expectation, as resampling erodes
+  their diversity, so leave them out of MDD estimates on the final cloud). They are left out
+  of the health flags' correlation check and of the stage health CSV's largest-correlation
+  and smallest-jump columns. A checkpoint written with them must be resumed with at least the
+  same list. Empty (the default): runs are bitwise unchanged.
 
 Changes:
 - `smc(...; bridge_sampling = true)` / `smc_bridge_sampling` now use the real-line t
