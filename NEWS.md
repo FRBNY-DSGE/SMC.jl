@@ -23,6 +23,14 @@ New Features:
   acceptance and scales are recorded in `stage_health` (extra CSV columns) and saved in
   checkpoints (with `blockwise_c`; resuming with other blocks or another `blockwise_c` is
   refused). Both are off by default, and default runs are bitwise unchanged.
+- `smc` takes `frozen_params`: free parameters (names or indices) that no MH block proposes,
+  so every particle keeps its value. They stay free in the model but leave the mutation
+  blocks and the drift diagnostic (`drift_params`); the acceptance rate divides by the free
+  parameters that move. Saved in checkpoints and the output. A checkpoint written before the
+  freeze resumes (with `param_blocks`: its last group = this run's plus the frozen ones), with
+  its block scales and drift state, the frozen entries of the drift direction zeroed and the
+  alarm history restarted. For parameters the likelihood does not depend on (e.g. a dummy in
+  both models of a bridge). Empty (the default): runs are bitwise unchanged.
 
 Changes:
 - `smc(...; bridge_sampling = true)` / `smc_bridge_sampling` now use the real-line t
@@ -33,6 +41,10 @@ Changes:
   change; everything else in a run is bitwise unchanged.
 - `smc_log_mdd`'s docstring warns that the incremental-weight estimate is biased low when the
   mutation lags the target.
+- Resuming a checkpoint now zeroes the drift EWMA direction (`g`, `pc`) outside the run's
+  `drift_params`. A run resumed with fewer `drift_params` than the checkpoint's kept the old
+  weight of the dropped parameters in the direction for good (the EWMA updates only the
+  gated entries). Resumes with unchanged `drift_params` are bitwise unchanged.
 
 Bug Fixes:
 - Adaptive bridge tempering now handles particles with `-Inf` new-data likelihood without
