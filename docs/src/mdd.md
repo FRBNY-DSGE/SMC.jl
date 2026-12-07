@@ -57,6 +57,35 @@ res = bridge_combine(bd, logkernel; lognorm = effective_prior_lognorm(m.paramete
 res.log_mdd, res.nse, res.nse_batch, res.is_log_mdd
 ```
 
+### Checking the incremental-weight bookkeeping
+
+`smc_mdd_diagnostics` recomputes `smc_log_mdd` stage by stage from the saved `w` and `W`
+and checks the matrices:
+- they have one column per stage;
+- the `W` columns sum to N, and `w[:, 1]` is unused;
+- there are no NaN, Inf or negative weights (zeros from underflow are counted, not flagged);
+- the resampled columns (all ones) match `cloud.resamples`;
+- the ESS recomputed from `w` and `W` matches `cloud.ESS`, which ties each column pair to its
+  stage;
+- the logged value matches, and a final file ends at φ = 1.
+
+It also returns the per-stage increments, the incremental ESS, a split by φ range and the
+left-Riemann thermodynamic integral of the same weights. The SMC sum exceeds that integral by
+Jensen's inequality for any weights, so the gap is information, not a check.
+
+`smc_check_resume` checks that a run resumed from a checkpoint kept the checkpoint's columns
+of `w`, `W` and φ. For a run that is not a bridge, it also checks that the next stage was
+weighted with the checkpoint's log-likelihoods.
+
+Passing them shows the sum is computed correctly for the path the sampler took; it says
+nothing about the low bias above.
+
+```julia
+d = smc_mdd_diagnostics("smc_cloud_….jld2"; phi_breaks = [0.01, 0.1, 0.5])
+d.ok, d.checks, d.log_mdd, d.ti_gap, d.by_phi
+smc_check_resume("smc_cloud_…_stage=590.jld2", "smc_cloud_….jld2").ok
+```
+
 ### Functions
 
 ```@docs
@@ -74,4 +103,6 @@ BoundsTransform
 parameter_slots
 duplicate_clusters
 smc_log_mdd
+smc_mdd_diagnostics
+smc_check_resume
 ```

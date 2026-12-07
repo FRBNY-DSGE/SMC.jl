@@ -1,6 +1,18 @@
 # Unreleased
 
 New Features:
+- `smc_mdd_diagnostics(w, W, tempering_schedule)` (also from a `Cloud` with `w`/`W`, or an
+  `smc` output or checkpoint file): recomputes `smc_log_mdd` stage by stage (bitwise) and
+  checks the weight bookkeeping (columns per stage, `W` column sums, `w[:, 1]`, NaN/Inf/
+  negative weights, resampled columns vs `cloud.resamples`, the ESS history vs `cloud.ESS`,
+  the logged value and φ_S = 1 for a final file). Returns per-stage increments, ESS/N and
+  conditional ESS, the largest share of zero incremental weights, a split by φ range, and the
+  left-Riemann thermodynamic integral with its Jensen gap (information only).
+  `smc_check_resume(w_ckpt, W_ckpt, φ_ckpt, w, W, φ)` (or two file paths) checks that a run
+  resumed from a checkpoint kept the checkpoint's columns exactly and, for a run that is not
+  a bridge, weighted the next stage with the checkpoint's log-likelihoods. Both handle fixed
+  schedules, whose cloud holds all n_Φ values from the start. Diagnostics only: no change to
+  `smc`.
 - Marginal data density estimators (`src/mdd_estimators.jl`, docs page "Marginal Data
   Density"): `bridge_sampling` (Meng–Wong on the real line with a multivariate t proposal;
   one-shot with any `map`/`pmap`, or `bridge_draws` → evaluate `proposal_parameters` →
