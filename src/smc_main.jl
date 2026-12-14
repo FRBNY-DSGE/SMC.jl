@@ -71,6 +71,27 @@ function smc(loglikelihood::Function, parameters::ParameterVector{U}, data::Matr
     Scales must be finite and positive. `nothing` (the default) starts every group at `c`. Ignored
     with `continue_intermediate`, which resumes the checkpoint's scales.
 - `n_mh_steps::Int = 1`: Number of Metropolis Hastings steps to attempt during the mutation step.
+- `frozen_params::AbstractVector = []`: free parameters (names or indices, as in `param_blocks`)
+    that no MH block proposes: every particle keeps its value through the run. They stay free
+    in the model (each particle's value reaches the prior and both likelihoods) but leave the
+    last block group (with `param_blocks`) or the random blocks (without), and the drift
+    diagnostic (`drift_params`; their entries of the direction `drift_dir` and of the EWMA are
+    zero). Meant for parameters that neither likelihood depends on, e.g. a dummy kept in both
+    models of a bridge: their marginal then stays what it was when they were frozen (the
+    weights do not depend on them), but only in expectation: frozen values are never
+    rejuvenated, so resampling erodes their diversity (e.g. 11 distinct values out of 500
+    after about 300 stages). MDD estimates on the final cloud (modified harmonic mean, bridge
+    sampling) should therefore leave the frozen dimensions out; where the likelihood does not
+    depend on them they integrate out against their prior. Each entry must be a free parameter listed once, not in
+    `param_blocks`, and at least one free parameter must still move; needs `ridge_mode = :off`
+    (the ridge moves every free parameter). Empty (the default) changes nothing. The
+    acceptance rate (`cloud.accept`) divides by the free parameters that move. Saved as
+    `frozen_params` in checkpoints and in the output. Resuming a checkpoint written without
+    them works: with `param_blocks`, when the checkpoint's last group = this run's plus the
+    frozen ones (its block scales are kept); the drift state is kept with the frozen entries
+    of its direction zeroed and the alarm history (`recent_z`) restarted. A checkpoint written
+    with `frozen_params` must be resumed with at least the same list. The health flags and the
+    stage health CSV leave them out of the "particles are not moving" correlation check.
 - `λ::S = 2.1`: The 'bending coefficient' λ in Φ(n) = (n/N(Φ))^λ
 - `n_Φ::Int = 300`: Number of stages in the tempering schedule.
 - `resampling_method::Symbol`: Which resampling method to use.
@@ -269,6 +290,7 @@ function _smc(loglikelihood::Function, parameters::ParameterVector{U}, data::Mat
              param_blocks::AbstractVector = Vector{Vector{Int}}(),
              blockwise_c::Bool = false,
              initial_c_blocks::Union{Nothing, AbstractVector{<:Real}, AbstractDict} = nothing,
+             frozen_params::AbstractVector = Symbol[],
 
              λ::S = 2.1,
              n_Φ::Int64 = 300,
@@ -480,6 +502,40 @@ n_fixed_para = length(fixed_para_inds)
     # (group K+1, split at random into n_blocks blocks every stage). With neither param_blocks
     # nor blockwise_c (the default) nothing below the per-stage block draw changes.
     fixed_blocks, rest_block = resolve_param_blocks(param_blocks, para_symbols, free_para_inds)
+    # frozen_params (names or indices, as in param_blocks): free parameters that no MH block
+    # proposes, so every particle keeps its value. They stay free in the model (update! writes
+    # each particle's value, the prior and both likelihoods see it), they just leave the "rest"
+    # group and the drift diagnostic. Meant for parameters neither likelihood depends on.
+    # Empty (the default) changes nothing.
+    frozen_free = if isempty(frozen_params)
+        Int[]
+    else
+        # resolve_param_blocks checks the entries (known, free, listed once); name the keyword
+        try
+            resolve_param_blocks([frozen_params], para_symbols, free_para_inds)[1][1]
+        catch e
+            e isa ArgumentError || rethrow()
+            throw(ArgumentError(replace(e.msg, "param_blocks[1]" => "frozen_params",
+                                        "param_blocks" => "frozen_params")))
+        end
+    end
+    #= Old (acdadae): resolve_param_blocks's errors named param_blocks
+    frozen_free = isempty(frozen_params) ? Int[] :
+        resolve_param_blocks([frozen_params], para_symbols, free_para_inds)[1][1]
+    =#
+    if !isempty(frozen_free)
+        any(b -> !isempty(intersect(b, frozen_free)), fixed_blocks) &&
+            throw(ArgumentError("frozen_params must not be listed in param_blocks"))
+        ridge_mode == :off ||
+            throw(ArgumentError("frozen_params needs ridge_mode = :off (the ridge moves every free parameter)"))
+        rest_block = setdiff(rest_block, frozen_free)
+        isempty(fixed_blocks) && isempty(rest_block) &&
+            throw(ArgumentError("frozen_params lists every free parameter: no MH block would be left"))
+    end
+    # Free parameters the MH blocks move (the denominator of the acceptance rate)
+    n_moved_para = n_free_para - length(frozen_free)
+    frozen_syms = para_symbols[free_para_inds[frozen_free]]
+    frozen_migration = false     # set on resuming a checkpoint written before frozen_params
     track_blocks = !isempty(fixed_blocks) || blockwise_c
     n_groups     = length(fixed_blocks) + (isempty(rest_block) ? 0 : 1)
     block_labels = vcat([length(b) == 1 ? string(para_symbols[free_para_inds[b[1]]]) : "block$k"
@@ -495,6 +551,9 @@ n_fixed_para = length(fixed_para_inds)
     # Drift diagnostic: the free parameters its direction uses, and the settings of the fixes
     drift_gate = isempty(drift_params) ? collect(1:n_free_para) :
         resolve_param_blocks([drift_params], para_symbols, free_para_inds)[1][1]
+    drift_gate = setdiff(drift_gate, frozen_free)
+    isempty(frozen_free) || !isempty(drift_gate) ||
+        throw(ArgumentError("every drift_params entry is in frozen_params: the drift diagnostic would have no parameters"))
     drift_settings = DriftSettings(drift_gate, n_free_para; span = drift_ewma_span, lag = drift_direction_lag,
                                    trigger_z = drift_trigger_z, trigger_stages = drift_trigger_stages,
                                    calm_z = drift_calm_z, ridge_mode = ridge_mode, ridge_prob = ridge_prob,
@@ -705,7 +764,16 @@ end
                 c_blocks      = load(loadpath, "c_blocks")
                 accept_blocks = load(loadpath, "accept_blocks")
                 saved_blocks  = load(loadpath, "param_blocks")
-                saved_blocks == block_names ||
+                # A checkpoint written before frozen_params: the same groups, its last group
+                # = this run's plus the frozen parameters (they leave it)
+                frozen_migration = !isempty(frozen_free) && saved_blocks != block_names &&
+                    length(saved_blocks) == length(block_names) &&
+                    all(saved_blocks[g] == block_names[g] for g in 1:length(block_names)-1) &&
+                    all(s -> s in saved_blocks[end], frozen_syms) &&
+                    filter(s -> !(s in frozen_syms), saved_blocks[end]) == block_names[end]
+                frozen_migration && verbose != :none &&
+                    @info "Resuming a checkpoint written before frozen_params: $(frozen_syms) leave the last block group ($(length(saved_blocks[end])) -> $(length(block_names[end])) parameters); its block scales are kept and the drift alarm history is restarted"
+                saved_blocks == block_names || frozen_migration ||
                     throw(ArgumentError("param_blocks differ from the checkpoint's: this run has " *
                                         "$(length(block_names)) block groups $block_names, " *
                                         "checkpoint $loadpath has $(length(saved_blocks)) " *
@@ -741,6 +809,13 @@ end
                 accept_blocks = fill(cloud.accept, n_groups)
             end
         end
+        # A checkpoint's frozen parameters stay frozen: resuming it with fewer would unfreeze
+        # them silently (with param_blocks the block check above already refuses it)
+        ckpt_frozen = "frozen_params" in checkpoint_keys ? Symbol.(load(loadpath, "frozen_params")) : Symbol[]
+        issubset(ckpt_frozen, frozen_syms) ||
+            throw(ArgumentError("checkpoint $loadpath was written with frozen_params = $ckpt_frozen, " *
+                                "but this run freezes $frozen_syms: resume it with frozen_params " *
+                                "listing at least $ckpt_frozen"))
     else
         w_matrix = zeros(n_parts, 1)
         W_matrix = tempered_update ? (sum(get_weights(cloud)) <= 1.0 ?
@@ -776,6 +851,23 @@ end
         drift_settings.ridge_mode == :off || (drift_state["ridge_c"] = saved_state["ridge_c"])
         drift_settings.adaptive_mh &&
             (drift_state["n_mh"] = clamp(saved_state["n_mh"], n_mh_steps, n_mh_max))
+        # The direction lives on the drift parameters only. A run that keeps its drift_params
+        # has zeros elsewhere already (no-op); one that drops parameters from them (e.g. on
+        # frozen_params) must not keep their old EWMA weight in u.
+        for k in 1:n_free_para
+            k in drift_settings.gate && continue
+            drift_state["g"][k] = 0.0
+            drift_state["pc"][k] = 0.0
+        end
+        # The alarm history was measured along the old direction: restart it when this run
+        # freezes parameters the checkpoint did not (none if it has no "frozen_params"), with
+        # or without param_blocks
+        saved_frozen = "frozen_params" in checkpoint_keys ? Symbol.(load(loadpath, "frozen_params")) : Symbol[]
+        frozen_changed = !isempty(frozen_syms) && !issubset(frozen_syms, saved_frozen)
+        (frozen_migration || frozen_changed) && empty!(drift_state["recent_z"])
+        #= Old (acdadae): only on a migration detected from the block groups
+        frozen_migration && empty!(drift_state["recent_z"])
+        =#
     end
     add_drift_health!(health, n_free_para)
     if drift_initial_direction !== nothing && !(continue_intermediate && "drift_state" in checkpoint_keys)
@@ -982,10 +1074,13 @@ ridge_stage = ridge_move_for_stage(drift_settings, drift_state, sd_selected, R_f
 # Each column is a particle plus its number of -Inf (failed) proposals, with blocks tracked its
 # number of accepted proposals per block (the next length(blocks_free) rows) and, with a ridge
 # move, its tried and accepted ridge moves (the last two rows)
+# The acceptance rate divides by the free parameters the blocks move (n_moved_para =
+# n_free_para without frozen_params; acdadae divided by n_free_para, so a run with frozen_params
+# reported a rate n_moved/n_free too low and, with a shared c, adapted c to it)
 new_particles = if parallel
     @distributed (hcat) for k in 1:n_parts
         Random.seed!(stream_seed(run_seed, :mutation_particle, i, k))
-        mutation_closure(cloud.particles[k, :], θ_bar_fr, R_fr_mix, n_free_para,
+        mutation_closure(cloud.particles[k, :], θ_bar_fr, R_fr_mix, n_moved_para,
                          blocks_free, blocks_all, ϕ_n; c = c_mutation, α = α,
                          n_mh_steps = n_mh_stage, old_data = old_data,
                          track_blocks = track_blocks, ridge = ridge_stage)
@@ -993,7 +1088,7 @@ new_particles = if parallel
 else
     hcat([begin
         Random.seed!(stream_seed(run_seed, :mutation_particle, i, k))
-        mutation_closure(cloud.particles[k, :], θ_bar_fr, R_fr_mix, n_free_para,
+        mutation_closure(cloud.particles[k, :], θ_bar_fr, R_fr_mix, n_moved_para,
                            blocks_free, blocks_all, ϕ_n; c = c_mutation,
                            α = α, n_mh_steps = n_mh_stage,
                            old_data = old_data, track_blocks = track_blocks,
@@ -1099,6 +1194,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
                 write(file, "eve", eve)
                 write(file, "n_resample_events", n_resample_events)
                 write(file, "drift_state", drift_state)
+                isempty(frozen_syms) || write(file, "frozen_params", frozen_syms)
                 if track_blocks
                     write(file, "c_blocks", c_blocks)
                     write(file, "accept_blocks", accept_blocks)
@@ -1168,7 +1264,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
     =#
 
     flags = stage_health_flags(health; thresholds = health_thresholds,
-                               para_names = para_symbols[free_para_inds])
+                               para_names = para_symbols[free_para_inds], exclude = frozen_free)
     gap = mdd_gap_flag(estimates)
     gap === nothing || push!(flags, gap)
     if verbose != :none
@@ -1182,6 +1278,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
                                "run_info" => run_info, "stage_health" => health,
                                "health_flags" => flags, "log_mdd_estimates" => estimates,
                                "drift_state" => drift_state)
+    isempty(frozen_syms) || (result["frozen_params"] = frozen_syms)
     if track_blocks
         result["c_blocks"]      = c_blocks
         result["accept_blocks"] = accept_blocks
@@ -1206,7 +1303,7 @@ update_cloud!(cloud, new_particles[1:end-1, :])
             end
         end
         write_stage_health(replace(savepath, r"\.jld2$" => "") * "_stage_health.csv", health;
-                           para_names = para_symbols[free_para_inds])
+                           para_names = para_symbols[free_para_inds], exclude = frozen_free)
         write_drift_health(replace(savepath, r"\.jld2$" => "") * "_drift.csv", health;
                            para_names = para_symbols[free_para_inds])
     end

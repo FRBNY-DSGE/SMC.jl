@@ -496,16 +496,25 @@ user-specified `fixed_blocks` are groups `1:K`, in the order given, and come fir
 remaining free parameters `rest` are split at random into `n_blocks` (sorted) blocks by
 `generate_free_blocks` (redrawn every stage), which all belong to group `K + 1`.
 
-With no fixed blocks this is `generate_free_blocks(n_free_para, n_blocks; rng = rng)`, a
-single group, and draws the same blocks from `rng`.
+With no fixed blocks and `rest == 1:n_free_para` this is
+`generate_free_blocks(n_free_para, n_blocks; rng = rng)`, a single group, and draws the same
+blocks from `rng`. With no fixed blocks and a shorter `rest` (`smc`'s `frozen_params` left out)
+only `rest` is split, still as one group.
 """
 function generate_stage_blocks(fixed_blocks::Vector{Vector{Int64}}, rest::Vector{Int64},
                                n_free_para::Int64, n_blocks::Int64;
                                rng::AbstractRNG = Random.default_rng())
+    if isempty(fixed_blocks) && rest == 1:n_free_para
+        blocks_free = generate_free_blocks(n_free_para, n_blocks; rng = rng)
+        return blocks_free, ones(Int64, length(blocks_free))
+    end
+    #= Old (acdadae): without fixed blocks `rest` was ignored, so frozen_params without
+       param_blocks still had every free parameter proposed
     if isempty(fixed_blocks)
         blocks_free = generate_free_blocks(n_free_para, n_blocks; rng = rng)
         return blocks_free, ones(Int64, length(blocks_free))
     end
+    =#
     rest_blocks = [sort(rest[b]) for b in generate_free_blocks(length(rest), n_blocks; rng = rng)]
     K = length(fixed_blocks)
     return vcat(fixed_blocks, rest_blocks), vcat(collect(1:K), fill(K + 1, length(rest_blocks)))

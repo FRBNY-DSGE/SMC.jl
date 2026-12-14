@@ -196,13 +196,15 @@ end
 
 """
 ```
-stage_health_flags(h; thresholds = DEFAULT_HEALTH_THRESHOLDS, para_names = nothing)
+stage_health_flags(h; thresholds = DEFAULT_HEALTH_THRESHOLDS, para_names = nothing, exclude = Int[])
 ```
 Flags (strings) for the per-stage record `h` of a run (see `new_stage_health`). An empty
-vector means no flag fired.
+vector means no flag fired. `exclude` lists free-parameter indices (rows of `h["corr"]`) left
+out of the pre/post-mutation correlation check, e.g. `smc`'s `frozen_params`, which never move
+by design.
 """
 function stage_health_flags(h::AbstractDict; thresholds = DEFAULT_HEALTH_THRESHOLDS,
-                            para_names = nothing)
+                            para_names = nothing, exclude::AbstractVector{<:Integer} = Int[])
     flags = String[]
     n = n_stages(h)
     n == 0 && return flags
@@ -223,6 +225,10 @@ function stage_health_flags(h::AbstractDict; thresholds = DEFAULT_HEALTH_THRESHO
 
     late = max(1, n - ceil(Int, thresholds.late_share * n) + 1):n
     corr = h["corr"]
+    if !isempty(exclude)
+        corr = copy(corr)
+        corr[exclude, :] .= NaN        # left out: NaN counts as -Inf below
+    end
     if size(corr, 1) > 0
         late_corr = [maximum(x -> isnan(x) ? -Inf : x, corr[:, s]) for s in late]
         sticky = late[late_corr .> thresholds.max_late_corr]
@@ -251,14 +257,16 @@ end
 
 """
 ```
-write_stage_health(path, h; para_names = nothing)
+write_stage_health(path, h; para_names = nothing, exclude = Int[])
 ```
 Write the per-stage record as CSV: the scalar columns plus, per stage, the largest pre/post
 correlation and the smallest relative jump distance with the parameters they belong to.
 A record with block groups (see `add_block_health!`) has, after those, an `accept_<label>`
-and a `c_<label>` column per group.
+and a `c_<label>` column per group. The free parameters in `exclude` (e.g. `smc`'s
+`frozen_params`) are left out of the largest correlation and the smallest jump distance.
 """
-function write_stage_health(path::AbstractString, h::AbstractDict; para_names = nothing)
+function write_stage_health(path::AbstractString, h::AbstractDict; para_names = nothing,
+                            exclude::AbstractVector{<:Integer} = Int[])
     name(k) = para_names === nothing ? string(k) : string(para_names[k])
     nanmax(v) = isempty(v) || all(isnan, v) ? (NaN, 0) : findmax(x -> isnan(x) ? -Inf : x, v)
     nanmin(v) = isempty(v) || all(isnan, v) ? (NaN, 0) : findmin(x -> isnan(x) ? Inf : x, v)
@@ -267,8 +275,12 @@ function write_stage_health(path::AbstractString, h::AbstractDict; para_names = 
         println(io, join((STAGE_HEALTH_COLUMNS..., "max_corr", "max_corr_para", "min_esjd", "min_esjd_para",
                           ("accept_" .* labels)..., ("c_" .* labels)...), ","))
         for s in 1:n_stages(h)
-            mc, kc = nanmax(h["corr"][:, s])
-            me, ke = nanmin(h["esjd"][:, s])
+            corr_s, esjd_s = h["corr"][:, s], h["esjd"][:, s]
+            if !isempty(exclude)
+                corr_s[exclude] .= NaN; esjd_s[exclude] .= NaN
+            end
+            mc, kc = nanmax(corr_s)
+            me, ke = nanmin(esjd_s)
             row = [string(h[col][s]) for col in STAGE_HEALTH_COLUMNS]
             push!(row, string(mc), kc == 0 ? "" : name(kc), string(me), ke == 0 ? "" : name(ke))
             if !isempty(labels)
