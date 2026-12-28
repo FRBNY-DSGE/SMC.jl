@@ -19,10 +19,6 @@ jobs:
         with:
           version: ${{ matrix.version }}
           arch: ${{ matrix.arch }}
-      # SMC uses the stdev keyword for DegenerateMvNormal, which requires the migrated
-      # ModelConstructors implementation instead of the registered release.
-      - name: Use migrated ModelConstructors (integration branch)
-        run: julia --project=. --color=yes -e 'using Pkg; Pkg.add(PackageSpec(url="https://github.com/FRBNY-DSGE/ModelConstructors.jl", rev="integration"))'
       - uses: julia-actions/julia-buildpkg@v1
       - name: Run the complete package test suite
         run: julia --project=. --color=yes --code-coverage=user -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
